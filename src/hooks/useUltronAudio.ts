@@ -18,6 +18,7 @@ export function useUltronAudio() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const activeSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const rafRef = useRef<number | null>(null);
+  const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const speakSessionRef = useRef<number>(0);
 
   const stopMeterLoop = useCallback(() => {
@@ -25,7 +26,44 @@ export function useUltronAudio() {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
+    if (watchdogRef.current !== null) {
+      clearTimeout(watchdogRef.current);
+      watchdogRef.current = null;
+    }
     audioLevelRef.current = 0;
+  }, []);
+
+  const unlockAudio = useCallback(() => {
+    if (typeof window === "undefined") return;
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      if (AudioCtx) {
+        if (!audioCtxRef.current) {
+          audioCtxRef.current = new AudioCtx();
+        }
+        const ctx = audioCtxRef.current;
+        if (ctx.state === "suspended") {
+          void ctx.resume();
+        }
+        const silent = ctx.createBuffer(1, 1, 22050);
+        const src = ctx.createBufferSource();
+        src.buffer = silent;
+        src.connect(ctx.destination);
+        src.start(0);
+      }
+    } catch {
+      // non-fatal autoplay unlock attempt
+    }
+    try {
+      if ("speechSynthesis" in window) {
+        window.speechSynthesis.getVoices();
+      }
+    } catch {
+      // ignore
+    }
   }, []);
 
   const stopSpeaking = useCallback(() => {
@@ -106,24 +144,46 @@ export function useUltronAudio() {
       utterance.onend = finish;
       utterance.onerror = finish;
 
+      // Safety watchdog in case a browser silently drops onend
+      const maxDurationMs = Math.min(60000, Math.max(6000, text.length * 140));
+      watchdogRef.current = setTimeout(finish, maxDurationMs);
+
       rafRef.current = requestAnimationFrame(pumpEnvelope);
       window.speechSynthesis.speak(utterance);
+      try {
+        window.speechSynthesis.resume();
+      } catch {
+        // ignore
+      }
     },
     [stopMeterLoop]
   );
 
   const speakText = useCallback(
-    async (text: string) => {
+    async (
+      text: string,
+      customKeys?: { elevenLabsKey?: string; voiceId?: string }
+    ) => {
       const clean = text.trim();
       if (!clean) return;
 
       stopSpeaking();
       const sessionId = speakSessionRef.current;
 
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (customKeys?.elevenLabsKey?.trim()) {
+        headers["x-ultron-elevenlabs-key"] = customKeys.elevenLabsKey.trim();
+      }
+      if (customKeys?.voiceId?.trim()) {
+        headers["x-ultron-voice-id"] = customKeys.voiceId.trim();
+      }
+
       try {
         const res = await fetch("/api/tts", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({ text: clean }),
         });
 
@@ -231,6 +291,7 @@ export function useUltronAudio() {
     isSpeaking,
     audioLevelRef,
     voiceDiagnostic,
+    unlockAudio,
     speakText,
     stopSpeaking,
   };

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { cleanEnv } from "@/lib/env";
 import { runUltronChat, type ChatTurnMessage } from "@/lib/gemini";
 import type { MemoryFact } from "@/lib/memory";
 
@@ -44,8 +45,13 @@ export async function POST(req: NextRequest) {
     const clientMemories = Array.isArray(body.clientMemories)
       ? (body.clientMemories as MemoryFact[])
       : undefined;
+    const overrideGeminiKey = cleanEnv(req.headers.get("x-ultron-gemini-key"));
 
-    const result = await runUltronChat({ messages, clientMemories });
+    const result = await runUltronChat({
+      messages,
+      clientMemories,
+      ...(overrideGeminiKey ? { overrideGeminiKey } : {}),
+    });
     return NextResponse.json(result, {
       headers: { "Cache-Control": "no-store" },
     });

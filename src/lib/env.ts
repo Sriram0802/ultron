@@ -5,6 +5,7 @@ export interface EnvConfig {
   geminiKeys: string[];
   geminiModel: string;
   elevenLabsKey: string;
+  elevenLabsKeys: string[];
   voiceId: string;
   elevenLabsModel: string;
   youtubeApiKey: string;
@@ -69,34 +70,69 @@ export function isPluginCliConnected(plugin: "gcalendar" | "gmail"): boolean {
   }
 }
 
+export function cleanEnv(val?: string | null): string {
+  if (!val) return "";
+  return val
+    .trim()
+    .replace(/^(['"])(.*)\1$/, "$2")
+    .trim();
+}
+
 export function getEnvConfig(): EnvConfig {
   const geminiKeys = Array.from(
     new Set(
-      [process.env.GEMINI_KEY, process.env.GEMINI_APIKEY]
-        .map((v) => (v || "").trim())
+      [
+        process.env.GEMINI_KEY,
+        process.env.GEMINI_API_KEY,
+        process.env.GEMINI_APIKEY,
+        process.env.GOOGLE_API_KEY,
+        process.env.GOOGLE_GENERATIVE_AI_API_KEY,
+        process.env.NEXT_PUBLIC_GEMINI_KEY,
+        process.env.NEXT_PUBLIC_GEMINI_API_KEY,
+      ]
+        .map((v) => cleanEnv(v))
+        .filter(Boolean)
+    )
+  );
+  const elevenLabsKeys = Array.from(
+    new Set(
+      [
+        process.env.ELEVENLABS_KEY,
+        process.env.ELEVENLABS_API_KEY,
+        process.env.ELEVENLABS_APIKEY,
+        process.env.XI_API_KEY,
+      ]
+        .map((v) => cleanEnv(v))
         .filter(Boolean)
     )
   );
   return {
     geminiKey: geminiKeys[0] || "",
     geminiKeys,
-    geminiModel: (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim(),
-    elevenLabsKey: (process.env.ELEVENLABS_KEY || process.env.ELEVENLABS_APIKEY || "").trim(),
-    voiceId: (process.env.VOICE_ID || process.env.ULTRON_VOICE || "JBFqnCBsd6RMkjVDRZzb").trim(),
-    elevenLabsModel: (process.env.ELEVENLABS_MODEL_ID || "eleven_multilingual_v2").trim(),
-    youtubeApiKey: (process.env.YOUTUBE_API_KEY || "").trim(),
-    youtubeChannelId: (process.env.YOUTUBE_CHANNEL_ID || "").trim(),
-    youtubeAccessToken: (process.env.YOUTUBE_ACCESS_TOKEN || "").trim(),
-    googleCalendarAccessToken: (process.env.GOOGLE_CALENDAR_ACCESS_TOKEN || "").trim(),
-    googleGmailAccessToken: (process.env.GOOGLE_GMAIL_ACCESS_TOKEN || "").trim(),
-    googleClientId: (process.env.GOOGLE_CLIENT_ID || "").trim(),
-    googleClientSecret: (process.env.GOOGLE_CLIENT_SECRET || "").trim(),
-    googleRefreshToken: (process.env.GOOGLE_REFRESH_TOKEN || "").trim(),
-    googleServiceAccountEmail: (process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || "").trim(),
-    googlePrivateKey: (process.env.GOOGLE_PRIVATE_KEY || "").replace(/\\n/g, "\n").trim(),
-    googleCalendarId: (process.env.GOOGLE_CALENDAR_ID || "primary").trim(),
-    kvRestApiUrl: (process.env.KV_REST_API_URL || "").trim().replace(/\/$/, ""),
-    kvRestApiToken: (process.env.KV_REST_API_TOKEN || "").trim(),
+    geminiModel: cleanEnv(process.env.GEMINI_MODEL) || "gemini-3.5-flash-lite",
+    elevenLabsKey: elevenLabsKeys[0] || "",
+    elevenLabsKeys,
+    voiceId:
+      cleanEnv(
+        process.env.VOICE_ID ||
+          process.env.ELEVENLABS_VOICE_ID ||
+          process.env.ULTRON_VOICE
+      ) || "JBFqnCBsd6RMkjVDRZzb",
+    elevenLabsModel:
+      cleanEnv(process.env.ELEVENLABS_MODEL_ID) || "eleven_multilingual_v2",
+    youtubeApiKey: cleanEnv(process.env.YOUTUBE_API_KEY),
+    youtubeChannelId: cleanEnv(process.env.YOUTUBE_CHANNEL_ID),
+    youtubeAccessToken: cleanEnv(process.env.YOUTUBE_ACCESS_TOKEN),
+    googleCalendarAccessToken: cleanEnv(process.env.GOOGLE_CALENDAR_ACCESS_TOKEN),
+    googleGmailAccessToken: cleanEnv(process.env.GOOGLE_GMAIL_ACCESS_TOKEN),
+    googleClientId: cleanEnv(process.env.GOOGLE_CLIENT_ID),
+    googleClientSecret: cleanEnv(process.env.GOOGLE_CLIENT_SECRET),
+    googleRefreshToken: cleanEnv(process.env.GOOGLE_REFRESH_TOKEN),
+    googleServiceAccountEmail: cleanEnv(process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+    googlePrivateKey: cleanEnv(process.env.GOOGLE_PRIVATE_KEY).replace(/\\n/g, "\n"),
+    googleCalendarId: cleanEnv(process.env.GOOGLE_CALENDAR_ID) || "primary",
+    kvRestApiUrl: cleanEnv(process.env.KV_REST_API_URL).replace(/\/$/, ""),
+    kvRestApiToken: cleanEnv(process.env.KV_REST_API_TOKEN),
   };
 }
 

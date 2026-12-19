@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getEnvConfig } from "@/lib/env";
+import { cleanEnv, getEnvConfig } from "@/lib/env";
 import { toSpokenText } from "@/lib/speechText";
 
 export const runtime = "nodejs";
@@ -19,13 +19,20 @@ export async function POST(req: NextRequest) {
     }
 
     const cfg = getEnvConfig();
-    if (!cfg.elevenLabsKey) {
+    const overrideKey = cleanEnv(req.headers.get("x-ultron-elevenlabs-key"));
+    const overrideVoice = cleanEnv(req.headers.get("x-ultron-voice-id"));
+    const effectiveKeys = Array.from(
+      new Set([overrideKey, ...cfg.elevenLabsKeys].filter(Boolean))
+    );
+    const voiceId = overrideVoice || cfg.voiceId;
+
+    if (effectiveKeys.length === 0) {
       return NextResponse.json(
         {
           error: "ElevenLabs API key not configured.",
           code: "missing_api_key",
           detail:
-            "Set ELEVENLABS_KEY (and VOICE_ID) in your environment to enable ElevenLabs synthesis.",
+            "Set ELEVENLABS_KEY (and VOICE_ID) in your environment or Systems → API Keys to enable ElevenLabs synthesis.",
           fallback: "browser_tts",
         },
         { status: 503 }
@@ -33,66 +40,75 @@ export async function POST(req: NextRequest) {
     }
 
     const url = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(
-      cfg.voiceId
+      voiceId
     )}`;
 
-    const upstream = await fetch(url, {
-      method: "POST",
-      headers: {
-        "xi-api-key": cfg.elevenLabsKey,
-        "Content-Type": "application/json",
-        Accept: "audio/mpeg",
-      },
-      body: JSON.stringify({
-        text: spoken,
-        model_id: cfg.elevenLabsModel,
-        voice_settings: {
-          stability: 0.52,
-          similarity_boost: 0.8,
-          style: 0.35,
-          use_speaker_boost: true,
-        },
-      }),
-      signal: AbortSignal.timeout(20000),
-      cache: "no-store",
-    });
+    let lastCode = "unknown";
+    let lastDetail = "ElevenLabs synthesis unavailable.";
 
-    if (!upstream.ok) {
-      let code = `http_${upstream.status}`;
-      let detail = `ElevenLabs returned HTTP ${upstream.status}.`;
+    for (const apiKey of effectiveKeys) {
+      const upstream = await fetch(url, {
+        method: "POST",
+        headers: {
+          "xi-api-key": apiKey,
+          "Content-Type": "application/json",
+          Accept: "audio/mpeg",
+        },
+        body: JSON.stringify({
+          text: spoken,
+          model_id: cfg.elevenLabsModel,
+          voice_settings: {
+            stability: 0.52,
+            similarity_boost: 0.8,
+            style: 0.35,
+            use_speaker_boost: true,
+          },
+        }),
+        signal: AbortSignal.timeout(20000),
+        cache: "no-store",
+      });
+
+      if (upstream.ok) {
+        const audioBuffer = await upstream.arrayBuffer();
+        return new NextResponse(audioBuffer, {
+          status: 200,
+          headers: {
+            "Content-Type": "audio/mpeg",
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+
+      lastCode = `http_${upstream.status}`;
+      lastDetail = `ElevenLabs returned HTTP ${upstream.status}.`;
       try {
         const errJson = (await upstream.json()) as {
           detail?: { status?: string; message?: string } | string;
         };
         if (typeof errJson.detail === "string") {
-          detail = errJson.detail;
+          lastDetail = errJson.detail;
         } else if (errJson.detail && typeof errJson.detail === "object") {
-          code = errJson.detail.status || code;
-          detail = errJson.detail.message || detail;
+          lastCode = errJson.detail.status || lastCode;
+          lastDetail = errJson.detail.message || lastDetail;
         }
       } catch {
         // preserve status fallback message
       }
 
-      return NextResponse.json(
-        {
-          error: "ElevenLabs TTS unavailable.",
-          code,
-          detail,
-          fallback: "browser_tts",
-        },
-        { status: 502 }
-      );
+      if (upstream.status !== 401 && upstream.status !== 403) {
+        break;
+      }
     }
 
-    const audioBuffer = await upstream.arrayBuffer();
-    return new NextResponse(audioBuffer, {
-      status: 200,
-      headers: {
-        "Content-Type": "audio/mpeg",
-        "Cache-Control": "no-store",
+    return NextResponse.json(
+      {
+        error: "ElevenLabs TTS unavailable.",
+        code: lastCode,
+        detail: lastDetail,
+        fallback: "browser_tts",
       },
-    });
+      { status: 502 }
+    );
   } catch (err) {
     return NextResponse.json(
       {

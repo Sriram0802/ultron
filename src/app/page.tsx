@@ -34,6 +34,19 @@ interface ChatMessageItem {
 }
 
 const LOCAL_MEMORY_KEY = "ultron_memories_v1";
+const LOCAL_KEYS_STORAGE = "ultron_client_keys_v1";
+
+interface ClientApiKeys {
+  geminiKey: string;
+  elevenLabsKey: string;
+  voiceId: string;
+}
+
+const EMPTY_CLIENT_KEYS: ClientApiKeys = {
+  geminiKey: "",
+  elevenLabsKey: "",
+  voiceId: "",
+};
 
 const QUICK_COMMANDS = [
   "Remember I'm building AI projects in TypeScript",
@@ -41,6 +54,36 @@ const QUICK_COMMANDS = [
   "Give me YouTube channel stats and 3 upload ideas",
   "Check my latest emails and upcoming meetings",
 ];
+
+function readLocalKeys(): ClientApiKeys {
+  if (typeof window === "undefined") return EMPTY_CLIENT_KEYS;
+  try {
+    const raw = window.localStorage.getItem(LOCAL_KEYS_STORAGE);
+    if (!raw) return EMPTY_CLIENT_KEYS;
+    const parsed = JSON.parse(raw) as Partial<ClientApiKeys>;
+    return {
+      geminiKey: typeof parsed.geminiKey === "string" ? parsed.geminiKey.trim() : "",
+      elevenLabsKey:
+        typeof parsed.elevenLabsKey === "string" ? parsed.elevenLabsKey.trim() : "",
+      voiceId: typeof parsed.voiceId === "string" ? parsed.voiceId.trim() : "",
+    };
+  } catch {
+    return EMPTY_CLIENT_KEYS;
+  }
+}
+
+function writeLocalKeys(keys: ClientApiKeys) {
+  if (typeof window === "undefined") return;
+  try {
+    if (!keys.geminiKey && !keys.elevenLabsKey && !keys.voiceId) {
+      window.localStorage.removeItem(LOCAL_KEYS_STORAGE);
+    } else {
+      window.localStorage.setItem(LOCAL_KEYS_STORAGE, JSON.stringify(keys));
+    }
+  } catch {
+    // ignore storage quota failures
+  }
+}
 
 function readLocalMemories(): MemoryFact[] {
   if (typeof window === "undefined") return [];
@@ -100,10 +143,20 @@ export default function UltronPage() {
   const [autoSpeak, setAutoSpeak] = useState(true);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [clientKeys, setClientKeys] = useState<ClientApiKeys>(EMPTY_CLIENT_KEYS);
+  const [draftGeminiKey, setDraftGeminiKey] = useState("");
+  const [draftElevenLabsKey, setDraftElevenLabsKey] = useState("");
+  const [draftVoiceId, setDraftVoiceId] = useState("");
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [keyFeedback, setKeyFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   const messagesRef = useRef<ChatMessageItem[]>([]);
   const memoriesRef = useRef<MemoryFact[]>([]);
   const autoSpeakRef = useRef(autoSpeak);
+  const clientKeysRef = useRef<ClientApiKeys>(EMPTY_CLIENT_KEYS);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -118,10 +171,15 @@ export default function UltronPage() {
     autoSpeakRef.current = autoSpeak;
   }, [autoSpeak]);
 
+  useEffect(() => {
+    clientKeysRef.current = clientKeys;
+  }, [clientKeys]);
+
   const {
     isSpeaking,
     audioLevelRef,
     voiceDiagnostic,
+    unlockAudio,
     speakText,
     stopSpeaking,
   } = useUltronAudio();
@@ -131,6 +189,7 @@ export default function UltronPage() {
       const text = rawText.trim();
       if (!text || isThinking) return;
 
+      unlockAudio();
       setChatError(null);
       stopSpeaking();
 
@@ -150,9 +209,17 @@ export default function UltronPage() {
       setIsThinking(true);
 
       try {
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+        };
+        const activeKeys = clientKeysRef.current;
+        if (activeKeys.geminiKey) {
+          headers["x-ultron-gemini-key"] = activeKeys.geminiKey;
+        }
+
         const res = await fetch("/api/chat", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({
             messages: nextHistory.map((m) => ({
               role: m.role,
@@ -196,7 +263,10 @@ export default function UltronPage() {
         setMessages((prev) => [...prev, assistantMsg]);
 
         if (autoSpeakRef.current) {
-          void speakText(assistantMsg.spokenReply || assistantMsg.content);
+          void speakText(assistantMsg.spokenReply || assistantMsg.content, {
+            elevenLabsKey: activeKeys.elevenLabsKey,
+            voiceId: activeKeys.voiceId,
+          });
         }
       } catch (err) {
         setChatError(
@@ -206,7 +276,7 @@ export default function UltronPage() {
         setIsThinking(false);
       }
     },
-    [isThinking, speakText, stopSpeaking]
+    [isThinking, speakText, stopSpeaking, unlockAudio]
   );
 
   const {
@@ -225,10 +295,11 @@ export default function UltronPage() {
     onTranscriptReady: submitCommand,
   });
 
-  // Load initial memories and system status
+  // Load initial memories, saved browser keys, and system status
   useEffect(() => {
     let active = true;
     const cached = readLocalMemories();
+    const savedKeys = readLocalKeys();
 
     fetch("/api/memory")
       .then((r) => r.json())
@@ -250,9 +321,26 @@ export default function UltronPage() {
     fetch("/api/status")
       .then((r) => r.json())
       .then((d: PublicSystemStatus) => {
-        if (active) setStatus(d);
+        if (!active) return;
+        setStatus(d);
+        if (savedKeys.geminiKey || savedKeys.elevenLabsKey || savedKeys.voiceId) {
+          setClientKeys(savedKeys);
+          setDraftGeminiKey(savedKeys.geminiKey);
+          setDraftElevenLabsKey(savedKeys.elevenLabsKey);
+          setDraftVoiceId(savedKeys.voiceId);
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (
+          active &&
+          (savedKeys.geminiKey || savedKeys.elevenLabsKey || savedKeys.voiceId)
+        ) {
+          setClientKeys(savedKeys);
+          setDraftGeminiKey(savedKeys.geminiKey);
+          setDraftElevenLabsKey(savedKeys.elevenLabsKey);
+          setDraftVoiceId(savedKeys.voiceId);
+        }
+      });
 
     return () => {
       active = false;
@@ -367,6 +455,70 @@ export default function UltronPage() {
     return "Hold Push-to-Talk (or Spacebar), arm Hey Ultron, or type below.";
   }, [interimTranscript, isThinking, isSpeaking, wakeArmed, voiceDiagnostic.engine]);
 
+  const handleVerifyAndSaveKeys = useCallback(async () => {
+    unlockAudio();
+    setKeyBusy(true);
+    setKeyFeedback(null);
+    const nextKeys: ClientApiKeys = {
+      geminiKey: draftGeminiKey.trim(),
+      elevenLabsKey: draftElevenLabsKey.trim(),
+      voiceId: draftVoiceId.trim(),
+    };
+    try {
+      const res = await fetch("/api/verify-key", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          geminiKey: nextKeys.geminiKey || undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        modelUsed?: string;
+        source?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setKeyFeedback({
+          ok: false,
+          message: data.error || "Gemini rejected this API key.",
+        });
+        return;
+      }
+      setClientKeys(nextKeys);
+      writeLocalKeys(nextKeys);
+      setChatError(null);
+      setKeyFeedback({
+        ok: true,
+        message: `Verified (${data.source === "custom" ? "custom browser key" : "server key"}) via ${data.modelUsed || "Gemini"}. Saved locally.`,
+      });
+    } catch (err) {
+      setKeyFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : "Verification request failed.",
+      });
+    } finally {
+      setKeyBusy(false);
+    }
+  }, [draftElevenLabsKey, draftGeminiKey, draftVoiceId, unlockAudio]);
+
+  const handleClearLocalKeys = useCallback(() => {
+    setClientKeys(EMPTY_CLIENT_KEYS);
+    setDraftGeminiKey("");
+    setDraftElevenLabsKey("");
+    setDraftVoiceId("");
+    writeLocalKeys(EMPTY_CLIENT_KEYS);
+    setKeyFeedback({
+      ok: true,
+      message: "Cleared browser-saved keys. Using server environment variables.",
+    });
+  }, []);
+
+  const hasCustomGemini = Boolean(clientKeys.geminiKey);
+  const geminiReady = hasCustomGemini || Boolean(status?.gemini.configured);
+  const showConfigureShortcut =
+    Boolean(chatError) && /gemini_key|api key|401|403|not valid/i.test(chatError || "");
+
   return (
     <div className="ultron-shell">
       <header className="ultron-header">
@@ -381,22 +533,31 @@ export default function UltronPage() {
         </div>
 
         <div className="header-actions">
-          <div className="status-chip" id="brain-status-chip">
+          <button
+            id="brain-status-chip"
+            type="button"
+            className="status-chip"
+            onClick={() => setShowDiagnostics(true)}
+            title="Click to open Systems & API Keys"
+          >
             <span
-              className={`status-dot ${status?.gemini.configured ? "online" : "warn"}`}
+              className={`status-dot ${geminiReady ? "online" : "warn"}`}
             />
             <span>
-              {status?.gemini.configured
-                ? `Gemini · ${status.gemini.model}`
-                : "Gemini Key Required"}
+              {hasCustomGemini
+                ? "Gemini · Custom Key"
+                : status?.gemini.configured
+                  ? `Gemini · ${status.gemini.model}`
+                  : "Gemini Key Required"}
             </span>
-          </div>
+          </button>
 
           <button
             id="auto-speak-toggle"
             type="button"
             className={`icon-btn ${autoSpeak ? "active" : ""}`}
             onClick={() => {
+              unlockAudio();
               if (autoSpeak && isSpeaking) stopSpeaking();
               setAutoSpeak((v) => !v);
             }}
@@ -426,7 +587,7 @@ export default function UltronPage() {
             type="button"
             className="icon-btn"
             onClick={() => setShowDiagnostics(true)}
-            title="View subsystem telemetry & configuration status"
+            title="View subsystem telemetry & configure API keys"
           >
             <SlidersHorizontal size={15} />
             <span>Systems</span>
@@ -437,16 +598,27 @@ export default function UltronPage() {
       {(voiceError || voiceDiagnostic.warning || chatError) && (
         <div className="voice-alert-banner" role="status">
           <span>{chatError || voiceError || voiceDiagnostic.warning}</span>
-          <button
-            type="button"
-            onClick={() => {
-              setChatError(null);
-              clearVoiceError();
-            }}
-            aria-label="Dismiss notice"
-          >
-            <X size={15} />
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexShrink: 0 }}>
+            {showConfigureShortcut && (
+              <button
+                type="button"
+                className="mini-action-btn"
+                onClick={() => setShowDiagnostics(true)}
+              >
+                Configure API Key
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setChatError(null);
+                clearVoiceError();
+              }}
+              aria-label="Dismiss notice"
+            >
+              <X size={15} />
+            </button>
+          </div>
         </div>
       )}
 
@@ -464,7 +636,10 @@ export default function UltronPage() {
                 id="wake-toggle-btn"
                 type="button"
                 className={`wake-button ${wakeArmed ? "armed" : ""}`}
-                onClick={toggleWakeMode}
+                onClick={() => {
+                  unlockAudio();
+                  toggleWakeMode();
+                }}
                 disabled={!speechSupported}
                 title={
                   speechSupported
@@ -490,6 +665,7 @@ export default function UltronPage() {
                 onPointerDown={(e) => {
                   if (!speechSupported || isThinking) return;
                   e.preventDefault();
+                  unlockAudio();
                   startPushToTalk();
                 }}
                 onPointerUp={() => stopPushToTalk()}
@@ -573,9 +749,13 @@ export default function UltronPage() {
                         <button
                           type="button"
                           className="mini-action-btn"
-                          onClick={() =>
-                            speakText(msg.spokenReply || msg.content)
-                          }
+                          onClick={() => {
+                            unlockAudio();
+                            void speakText(msg.spokenReply || msg.content, {
+                              elevenLabsKey: clientKeys.elevenLabsKey,
+                              voiceId: clientKeys.voiceId,
+                            });
+                          }}
                         >
                           <Volume2 size={12} />
                           <span>Replay Voice</span>
@@ -646,7 +826,7 @@ export default function UltronPage() {
         >
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="rail-header">
-              <h2 className="modal-title">Subsystem Telemetry</h2>
+              <h2 className="modal-title">Systems &amp; API Keys</h2>
               <button
                 id="close-diagnostics-btn"
                 type="button"
@@ -657,20 +837,109 @@ export default function UltronPage() {
               </button>
             </div>
 
+            <div className="key-config-box">
+              <div className="key-config-title">API Keys (Browser Override)</div>
+              <p className="key-config-hint">
+                If Vercel hasn&apos;t redeployed with your Environment Variables yet — or a
+                key is rejected — paste a valid Gemini key from Google AI Studio below to
+                test and activate Ultron instantly in this browser.
+              </p>
+              <input
+                id="custom-gemini-key-input"
+                type="password"
+                autoComplete="off"
+                className="memory-input"
+                placeholder="Gemini API Key (AIza...)"
+                value={draftGeminiKey}
+                onChange={(e) => setDraftGeminiKey(e.target.value)}
+              />
+              <div className="memory-add-row">
+                <input
+                  id="custom-elevenlabs-key-input"
+                  type="password"
+                  autoComplete="off"
+                  className="memory-input"
+                  placeholder="Optional ElevenLabs API Key"
+                  value={draftElevenLabsKey}
+                  onChange={(e) => setDraftElevenLabsKey(e.target.value)}
+                />
+                <input
+                  id="custom-voice-id-input"
+                  type="text"
+                  autoComplete="off"
+                  className="memory-input"
+                  placeholder="Optional Voice ID"
+                  value={draftVoiceId}
+                  onChange={(e) => setDraftVoiceId(e.target.value)}
+                  style={{ maxWidth: "170px" }}
+                />
+              </div>
+              <div className="key-config-actions">
+                <button
+                  id="test-save-keys-btn"
+                  type="button"
+                  className="icon-btn active"
+                  disabled={keyBusy}
+                  onClick={() => void handleVerifyAndSaveKeys()}
+                >
+                  <span>{keyBusy ? "Testing..." : "Test & Save Keys"}</span>
+                </button>
+                <button
+                  id="test-voice-btn"
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => {
+                    unlockAudio();
+                    void speakText("Ultron voice systems online.", {
+                      elevenLabsKey: draftElevenLabsKey.trim() || clientKeys.elevenLabsKey,
+                      voiceId: draftVoiceId.trim() || clientKeys.voiceId,
+                    });
+                  }}
+                >
+                  <Volume2 size={14} />
+                  <span>Test Voice</span>
+                </button>
+                {(clientKeys.geminiKey ||
+                  clientKeys.elevenLabsKey ||
+                  clientKeys.voiceId) && (
+                  <button
+                    id="clear-keys-btn"
+                    type="button"
+                    className="icon-btn"
+                    onClick={handleClearLocalKeys}
+                  >
+                    Clear Local Keys
+                  </button>
+                )}
+              </div>
+              {keyFeedback && (
+                <div
+                  id="key-feedback-msg"
+                  className={`key-status-msg ${keyFeedback.ok ? "ok" : "err"}`}
+                >
+                  {keyFeedback.message}
+                </div>
+              )}
+            </div>
+
             <div className="diag-row">
               <span>Gemini Brain</span>
               <span className="diag-detail">
-                {status?.gemini.configured
-                  ? `Ready (${status.gemini.model})`
-                  : "Missing GEMINI_KEY"}
+                {hasCustomGemini
+                  ? "Ready (Custom browser key)"
+                  : status?.gemini.configured
+                    ? `Ready (${status.gemini.model})`
+                    : "Missing GEMINI_KEY"}
               </span>
             </div>
             <div className="diag-row">
               <span>ElevenLabs TTS</span>
               <span className="diag-detail">
-                {status?.elevenLabs.configured
-                  ? `Configured (${status.elevenLabs.model})`
-                  : "Unconfigured (Browser fallback active)"}
+                {clientKeys.elevenLabsKey
+                  ? "Custom browser key active"
+                  : status?.elevenLabs.configured
+                    ? `Configured (${status.elevenLabs.model})`
+                    : "Unconfigured (Browser fallback active)"}
               </span>
             </div>
             <div className="diag-row">

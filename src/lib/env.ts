@@ -2,6 +2,7 @@ import fs from "node:fs";
 
 export interface EnvConfig {
   geminiKey: string;
+  geminiKeys: string[];
   geminiModel: string;
   elevenLabsKey: string;
   voiceId: string;
@@ -69,8 +70,16 @@ export function isPluginCliConnected(plugin: "gcalendar" | "gmail"): boolean {
 }
 
 export function getEnvConfig(): EnvConfig {
+  const geminiKeys = Array.from(
+    new Set(
+      [process.env.GEMINI_KEY, process.env.GEMINI_APIKEY]
+        .map((v) => (v || "").trim())
+        .filter(Boolean)
+    )
+  );
   return {
-    geminiKey: (process.env.GEMINI_KEY || process.env.GEMINI_APIKEY || "").trim(),
+    geminiKey: geminiKeys[0] || "",
+    geminiKeys,
     geminiModel: (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim(),
     elevenLabsKey: (process.env.ELEVENLABS_KEY || process.env.ELEVENLABS_APIKEY || "").trim(),
     voiceId: (process.env.VOICE_ID || process.env.ULTRON_VOICE || "JBFqnCBsd6RMkjVDRZzb").trim(),

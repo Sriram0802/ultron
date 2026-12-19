@@ -50,7 +50,9 @@
 
 ## Deploying to Vercel
 
-1. Push this directory to a GitHub/GitLab/Bitbucket repository (or deploy directly with `npx vercel`).
+[![Import & Deploy on Vercel](https://vercel.com/button)](https://vercel.com/new/import?s=https%3A%2F%2Fgithub.com%2FSriram0802%2Fultron)
+
+1. Click **[Deploy on Vercel](https://vercel.com/new/import?s=https%3A%2F%2Fgithub.com%2FSriram0802%2Fultron)** (or push this directory to a GitHub/GitLab/Bitbucket repository / run `npx vercel`).
 2. In **Vercel Project Settings → Environment Variables**, configure:
    - `GEMINI_KEY` (required)
    - `ELEVENLABS_KEY` and `VOICE_ID` (for ElevenLabs TTS)

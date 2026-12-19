@@ -1,69 +1,715 @@
-import Image from "next/image";
+"use client";
 
-export default function Home() {
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  Mic,
+  MicOff,
+  Radio,
+  RotateCcw,
+  Send,
+  SlidersHorizontal,
+  Square,
+  Volume2,
+  VolumeX,
+  X,
+} from "lucide-react";
+import { UltronCore, type CoreMode } from "@/components/UltronCore";
+import { ToolTraceCard } from "@/components/ToolTraceCard";
+import { MemoryPanel } from "@/components/MemoryPanel";
+import { useUltronAudio } from "@/hooks/useUltronAudio";
+import { useVoiceController } from "@/hooks/useVoiceController";
+import type { PublicSystemStatus } from "@/lib/env";
+import type { MemoryCategory, MemoryFact } from "@/lib/memory";
+import type { ToolTrace } from "@/lib/tools";
+
+interface ChatMessageItem {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  spokenReply?: string;
+  toolTraces?: ToolTrace[];
+  modelUsed?: string;
+  timestamp: string;
+}
+
+const LOCAL_MEMORY_KEY = "ultron_memories_v1";
+
+const QUICK_COMMANDS = [
+  "Remember I'm building AI projects in TypeScript",
+  "Check NVDA stock quote and short analysis",
+  "Give me YouTube channel stats and 3 upload ideas",
+  "Check my latest emails and upcoming meetings",
+];
+
+function readLocalMemories(): MemoryFact[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(LOCAL_MEMORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as MemoryFact[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalMemories(facts: MemoryFact[]) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(LOCAL_MEMORY_KEY, JSON.stringify(facts));
+  } catch {
+    // ignore storage quota failures
+  }
+}
+
+async function parseApiResponse<T>(res: Response): Promise<T> {
+  const raw = await res.text();
+  let parsed: unknown = null;
+  if (raw) {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (!res.ok) {
+    const errMessage =
+      parsed &&
+      typeof parsed === "object" &&
+      typeof (parsed as { error?: unknown }).error === "string"
+        ? (parsed as { error: string }).error
+        : `HTTP ${res.status}: ${raw.slice(0, 140) || res.statusText}`;
+    throw new Error(errMessage);
+  }
+
+  if (parsed === null) {
+    throw new Error(`Unexpected non-JSON response (HTTP ${res.status}).`);
+  }
+
+  return parsed as T;
+}
+
+export default function UltronPage() {
+  const [messages, setMessages] = useState<ChatMessageItem[]>([]);
+  const [memories, setMemories] = useState<MemoryFact[]>([]);
+  const [status, setStatus] = useState<PublicSystemStatus | null>(null);
+  const [inputText, setInputText] = useState("");
+  const [isThinking, setIsThinking] = useState(false);
+  const [autoSpeak, setAutoSpeak] = useState(true);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+
+  const messagesRef = useRef<ChatMessageItem[]>([]);
+  const memoriesRef = useRef<MemoryFact[]>([]);
+  const autoSpeakRef = useRef(autoSpeak);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  useEffect(() => {
+    memoriesRef.current = memories;
+  }, [memories]);
+
+  useEffect(() => {
+    autoSpeakRef.current = autoSpeak;
+  }, [autoSpeak]);
+
+  const {
+    isSpeaking,
+    audioLevelRef,
+    voiceDiagnostic,
+    speakText,
+    stopSpeaking,
+  } = useUltronAudio();
+
+  const submitCommand = useCallback(
+    async (rawText: string) => {
+      const text = rawText.trim();
+      if (!text || isThinking) return;
+
+      setChatError(null);
+      stopSpeaking();
+
+      const userMsg: ChatMessageItem = {
+        id: `u_${Date.now()}`,
+        role: "user",
+        content: text,
+        timestamp: new Date().toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+      };
+
+      const nextHistory = [...messagesRef.current, userMsg];
+      setMessages(nextHistory);
+      setInputText("");
+      setIsThinking(true);
+
+      try {
+        const res = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            messages: nextHistory.map((m) => ({
+              role: m.role,
+              content: m.content,
+            })),
+            clientMemories: memoriesRef.current,
+          }),
+        });
+
+        const data = await parseApiResponse<{
+          reply?: string;
+          spokenReply?: string;
+          toolTraces?: ToolTrace[];
+          memories?: MemoryFact[];
+          modelUsed?: string;
+          error?: string;
+        }>(res);
+
+        if (!data.reply) {
+          throw new Error(data.error || `Request failed with HTTP ${res.status}`);
+        }
+
+        if (Array.isArray(data.memories)) {
+          setMemories(data.memories);
+          writeLocalMemories(data.memories);
+        }
+
+        const assistantMsg: ChatMessageItem = {
+          id: `a_${Date.now()}`,
+          role: "assistant",
+          content: data.reply,
+          spokenReply: data.spokenReply || data.reply,
+          toolTraces: data.toolTraces || [],
+          modelUsed: data.modelUsed,
+          timestamp: new Date().toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+        };
+
+        setMessages((prev) => [...prev, assistantMsg]);
+
+        if (autoSpeakRef.current) {
+          void speakText(assistantMsg.spokenReply || assistantMsg.content);
+        }
+      } catch (err) {
+        setChatError(
+          err instanceof Error ? err.message : "Failed to communicate with Ultron core."
+        );
+      } finally {
+        setIsThinking(false);
+      }
+    },
+    [isThinking, speakText, stopSpeaking]
+  );
+
+  const {
+    speechSupported,
+    wakeArmed,
+    isListening,
+    interimTranscript,
+    voiceError,
+    clearVoiceError,
+    toggleWakeMode,
+    startPushToTalk,
+    stopPushToTalk,
+  } = useVoiceController({
+    isSpeaking,
+    isThinking,
+    onTranscriptReady: submitCommand,
+  });
+
+  // Load initial memories and system status
+  useEffect(() => {
+    let active = true;
+    const cached = readLocalMemories();
+
+    fetch("/api/memory")
+      .then((r) => r.json())
+      .then((d: { memories?: MemoryFact[] }) => {
+        if (!active) return;
+        if (Array.isArray(d.memories) && d.memories.length > 0) {
+          setMemories(d.memories);
+          writeLocalMemories(d.memories);
+        } else if (cached.length > 0) {
+          setMemories(cached);
+        }
+      })
+      .catch(() => {
+        if (active && cached.length > 0) {
+          setMemories(cached);
+        }
+      });
+
+    fetch("/api/status")
+      .then((r) => r.json())
+      .then((d: PublicSystemStatus) => {
+        if (active) setStatus(d);
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Scroll conversation to latest entry
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [messages, isThinking]);
+
+  // Hold Space key for Push-to-Talk when no input element has focus
+  useEffect(() => {
+    let spaceHeld = false;
+
+    const isEditableFocused = () => {
+      const el = document.activeElement;
+      if (!el) return false;
+      const tag = el.tagName.toLowerCase();
+      return (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        (el as HTMLElement).isContentEditable
+      );
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === "Space" && !e.repeat && !isEditableFocused()) {
+        e.preventDefault();
+        spaceHeld = true;
+        startPushToTalk();
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space" && spaceHeld) {
+        e.preventDefault();
+        spaceHeld = false;
+        stopPushToTalk();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [startPushToTalk, stopPushToTalk]);
+
+  const handleAddMemory = useCallback(
+    async (fact: string, category: MemoryCategory) => {
+      try {
+        setChatError(null);
+        const res = await fetch("/api/memory", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ fact, category }),
+        });
+        const data = await parseApiResponse<{ memories?: MemoryFact[] }>(res);
+        if (Array.isArray(data.memories)) {
+          setMemories(data.memories);
+          writeLocalMemories(data.memories);
+        }
+      } catch (err) {
+        setChatError(
+          err instanceof Error ? err.message : "Failed to save memory fact."
+        );
+      }
+    },
+    []
+  );
+
+  const handleDeleteMemory = useCallback(async (id: string) => {
+    try {
+      setChatError(null);
+      const res = await fetch(`/api/memory?id=${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      const data = await parseApiResponse<{ memories?: MemoryFact[] }>(res);
+      if (Array.isArray(data.memories)) {
+        setMemories(data.memories);
+        writeLocalMemories(data.memories);
+      }
+    } catch (err) {
+      setChatError(
+        err instanceof Error ? err.message : "Failed to delete memory fact."
+      );
+    }
+  }, []);
+
+  const coreMode: CoreMode = useMemo(() => {
+    if (isListening) return "listening";
+    if (isThinking) return "thinking";
+    if (isSpeaking) return "speaking";
+    if (wakeArmed) return "wake_armed";
+    return "idle";
+  }, [isListening, isThinking, isSpeaking, wakeArmed]);
+
+  const coreSubcaption = useMemo(() => {
+    if (interimTranscript) return interimTranscript;
+    if (isThinking) return "Evaluating Gemini neural graph & tool telemetry...";
+    if (isSpeaking) {
+      return voiceDiagnostic.engine === "elevenlabs"
+        ? "Transmitting neural voice via ElevenLabs."
+        : "Transmitting synthesized speech (browser fallback active).";
+    }
+    if (wakeArmed) return 'Continuous wake listener active — say "Hey Ultron" + command.';
+    return "Hold Push-to-Talk (or Spacebar), arm Hey Ultron, or type below.";
+  }, [interimTranscript, isThinking, isSpeaking, wakeArmed, voiceDiagnostic.engine]);
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
+    <div className="ultron-shell">
+      <header className="ultron-header">
+        <div className="brand-group">
+          <div className="brand-emblem" aria-hidden="true">
+            <span className="brand-emblem-dot" />
+          </div>
+          <div>
+            <h1 className="brand-title">ULTRON</h1>
+            <div className="brand-subtitle">Personal Voice AI Command Core</div>
+          </div>
         </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
+
+        <div className="header-actions">
+          <div className="status-chip" id="brain-status-chip">
+            <span
+              className={`status-dot ${status?.gemini.configured ? "online" : "warn"}`}
             />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
+            <span>
+              {status?.gemini.configured
+                ? `Gemini · ${status.gemini.model}`
+                : "Gemini Key Required"}
+            </span>
+          </div>
+
+          <button
+            id="auto-speak-toggle"
+            type="button"
+            className={`icon-btn ${autoSpeak ? "active" : ""}`}
+            onClick={() => {
+              if (autoSpeak && isSpeaking) stopSpeaking();
+              setAutoSpeak((v) => !v);
+            }}
+            title="Toggle automatic voice output"
           >
-            Documentation
-          </a>
+            {autoSpeak ? <Volume2 size={15} /> : <VolumeX size={15} />}
+            <span>{autoSpeak ? "Voice On" : "Muted"}</span>
+          </button>
+
+          <button
+            id="new-chat-btn"
+            type="button"
+            className="icon-btn"
+            onClick={() => {
+              stopSpeaking();
+              setMessages([]);
+              setChatError(null);
+            }}
+            title="Start a fresh conversation (Long-Term Memory remains active)"
+          >
+            <RotateCcw size={15} />
+            <span>New Session</span>
+          </button>
+
+          <button
+            id="diagnostics-btn"
+            type="button"
+            className="icon-btn"
+            onClick={() => setShowDiagnostics(true)}
+            title="View subsystem telemetry & configuration status"
+          >
+            <SlidersHorizontal size={15} />
+            <span>Systems</span>
+          </button>
         </div>
+      </header>
+
+      {(voiceError || voiceDiagnostic.warning || chatError) && (
+        <div className="voice-alert-banner" role="status">
+          <span>{chatError || voiceError || voiceDiagnostic.warning}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setChatError(null);
+              clearVoiceError();
+            }}
+            aria-label="Dismiss notice"
+          >
+            <X size={15} />
+          </button>
+        </div>
+      )}
+
+      <main className="workspace-grid">
+        <section className="command-stage" aria-label="Ultron Core and Dialogue">
+          <div className="core-chamber">
+            <UltronCore
+              mode={coreMode}
+              audioLevelRef={audioLevelRef}
+              subcaption={coreSubcaption}
+            />
+
+            <div className="voice-controls-row">
+              <button
+                id="wake-toggle-btn"
+                type="button"
+                className={`wake-button ${wakeArmed ? "armed" : ""}`}
+                onClick={toggleWakeMode}
+                disabled={!speechSupported}
+                title={
+                  speechSupported
+                    ? 'Toggle hands-free "Hey Ultron" wake detection'
+                    : "Web Speech API not supported in this browser"
+                }
+              >
+                <Radio size={15} />
+                <span>
+                  {!speechSupported
+                    ? "Speech API Unavailable"
+                    : wakeArmed
+                      ? 'Wake Armed: "Hey Ultron"'
+                      : 'Arm "Hey Ultron"'}
+                </span>
+              </button>
+
+              <button
+                id="ptt-btn"
+                type="button"
+                className={`ptt-button ${isListening ? "recording" : ""}`}
+                disabled={!speechSupported || isThinking}
+                onPointerDown={(e) => {
+                  if (!speechSupported || isThinking) return;
+                  e.preventDefault();
+                  startPushToTalk();
+                }}
+                onPointerUp={() => stopPushToTalk()}
+                onPointerCancel={() => stopPushToTalk()}
+                onClick={() => {
+                  // Supports click-toggle accessibility on keyboard/assistive devices
+                  if (!speechSupported || isThinking) return;
+                  if (isListening) stopPushToTalk();
+                }}
+                title="Hold to speak (or hold Spacebar)"
+              >
+                {isListening ? <MicOff size={16} /> : <Mic size={16} />}
+                <span>{isListening ? "Release to Send" : "Hold Push-to-Talk"}</span>
+              </button>
+
+              {isSpeaking && (
+                <button
+                  id="stop-speaking-btn"
+                  type="button"
+                  className="stop-speak-btn"
+                  onClick={stopSpeaking}
+                >
+                  <Square size={13} fill="currentColor" />
+                  <span>Silence Core</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="dialogue-panel">
+            <div className="dialogue-scroll" ref={scrollRef} id="dialogue-stream">
+              {messages.length === 0 ? (
+                <div className="empty-briefing">
+                  <h2>Command Core Ready</h2>
+                  <p>
+                    Speak &ldquo;Hey Ultron&rdquo;, hold Push-to-Talk (or Spacebar), or
+                    dispatch a directive below. Facts saved to your Memory Core carry
+                    across every session.
+                  </p>
+                  <div className="quick-prompts">
+                    {QUICK_COMMANDS.map((cmd, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        className="quick-chip"
+                        disabled={isThinking}
+                        onClick={() => submitCommand(cmd)}
+                      >
+                        {cmd}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                messages.map((msg) => (
+                  <div key={msg.id} className={`msg-row ${msg.role}`}>
+                    <div className="msg-meta">
+                      <span>{msg.role === "user" ? "OPERATOR" : "ULTRON"}</span>
+                      <span>·</span>
+                      <span>{msg.timestamp}</span>
+                      {msg.modelUsed && (
+                        <>
+                          <span>·</span>
+                          <span>{msg.modelUsed}</span>
+                        </>
+                      )}
+                    </div>
+
+                    {msg.toolTraces && msg.toolTraces.length > 0 && (
+                      <div className="tool-trace-stack">
+                        {msg.toolTraces.map((t, idx) => (
+                          <ToolTraceCard key={`${msg.id}_t_${idx}`} trace={t} />
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="msg-bubble">{msg.content}</div>
+
+                    {msg.role === "assistant" && (
+                      <div className="msg-actions">
+                        <button
+                          type="button"
+                          className="mini-action-btn"
+                          onClick={() =>
+                            speakText(msg.spokenReply || msg.content)
+                          }
+                        >
+                          <Volume2 size={12} />
+                          <span>Replay Voice</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+
+              {isThinking && (
+                <div className="msg-row assistant">
+                  <div className="msg-meta">
+                    <Activity size={12} />
+                    <span>ULTRON · PROCESSING</span>
+                  </div>
+                  <div className="msg-bubble" style={{ color: "var(--text-secondary)" }}>
+                    Analyzing directive and executing tool calls...
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <form
+              id="command-form"
+              className="composer-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitCommand(inputText);
+              }}
+            >
+              <input
+                id="command-input"
+                type="text"
+                className="composer-input"
+                placeholder='Ask Ultron anything (e.g., "Check AAPL stock" or "Schedule design sync tomorrow at 2pm")...'
+                value={inputText}
+                onChange={(e) => setInputText(e.target.value)}
+                disabled={isThinking}
+              />
+              <button
+                id="send-btn"
+                type="submit"
+                className="send-btn"
+                disabled={isThinking || !inputText.trim()}
+              >
+                <Send size={15} />
+                <span>Transmit</span>
+              </button>
+            </form>
+          </div>
+        </section>
+
+        <MemoryPanel
+          memories={memories}
+          onAddMemory={handleAddMemory}
+          onDeleteMemory={handleDeleteMemory}
+        />
       </main>
+
+      {showDiagnostics && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Ultron Subsystem Diagnostics"
+          onClick={() => setShowDiagnostics(false)}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="rail-header">
+              <h2 className="modal-title">Subsystem Telemetry</h2>
+              <button
+                id="close-diagnostics-btn"
+                type="button"
+                className="icon-btn"
+                onClick={() => setShowDiagnostics(false)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="diag-row">
+              <span>Gemini Brain</span>
+              <span className="diag-detail">
+                {status?.gemini.configured
+                  ? `Ready (${status.gemini.model})`
+                  : "Missing GEMINI_KEY"}
+              </span>
+            </div>
+            <div className="diag-row">
+              <span>ElevenLabs TTS</span>
+              <span className="diag-detail">
+                {status?.elevenLabs.configured
+                  ? `Configured (${status.elevenLabs.model})`
+                  : "Unconfigured (Browser fallback active)"}
+              </span>
+            </div>
+            <div className="diag-row">
+              <span>YouTube Data API</span>
+              <span className="diag-detail">
+                {status?.youtube.mode === "live_api"
+                  ? "Live YouTube v3 Connected"
+                  : "Sandbox Preview Mode"}
+              </span>
+            </div>
+            <div className="diag-row">
+              <span>Google Calendar</span>
+              <span className="diag-detail">
+                {status?.calendar.mode === "google_calendar"
+                  ? "Live Google Calendar v3"
+                  : "Local Calendar Vault"}
+              </span>
+            </div>
+            <div className="diag-row">
+              <span>Gmail / Mail</span>
+              <span className="diag-detail">
+                {status?.mail.mode === "gmail_api"
+                  ? "Live Gmail API v1"
+                  : "Local Mail Vault"}
+              </span>
+            </div>
+            <div className="diag-row">
+              <span>Long-Term Memory</span>
+              <span className="diag-detail">
+                {status?.memory.backend || "local_json"} ({memories.length} facts)
+              </span>
+            </div>
+            <div className="diag-row">
+              <span>Market Quotes</span>
+              <span className="diag-detail">Live Yahoo Finance v8 (Info Only)</span>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
